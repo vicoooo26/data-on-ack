@@ -1,0 +1,75 @@
+name: Sync Images to GHCR
+
+on:
+  workflow_dispatch:
+    inputs:
+      images:
+        description: >-
+          Images to sync, separated by commas, spaces or newlines
+          (e.g. nginx:1.25, quay.io/coreos/etcd:v3.5.0).
+          Each image is copied to ghcr.io/<owner>/<repo>/<original image path>.
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install crane
+        uses: imjasonh/setup-crane@v0.1
+
+      - name: Log in to GitHub Container Registry
+        env:
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GHCR_TOKEN" | crane auth login ghcr.io \
+            -u "$GHCR_USERNAME" \
+            --password-stdin
+
+      - name: Sync images
+        env:
+          RAW_IMAGES: ${{ inputs.images }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO_NAME: ${{ github.event.repository.name }}
+        run: |
+          set -euo pipefail
+
+          # GHCR requires the repository path to be lowercase; tags keep their original case.
+          OWNER_LOWER="$(echo "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
+          REPO_LOWER="$(echo "$REPO_NAME" | tr '[:upper:]' '[:lower:]')"
+          TARGET_PREFIX="ghcr.io/${OWNER_LOWER}/${REPO_LOWER}"
+
+          PARSED="$(echo "$RAW_IMAGES" | tr ', \t' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -v '^$' || true)"
+          if [ -z "$PARSED" ]; then
+            echo "::error::No image was parsed from the 'images' input"
+            exit 1
+          fi
+
+          echo "$PARSED" | while read -r SRC_IMAGE; do
+            # Drop the source registry host, keep the rest of the path as is.
+            # e.g. docker.io/library/nginx:1.25 -> library/nginx:1.25
+            #      quay.io/coreos/etcd:v3.5.0 -> coreos/etcd:v3.5.0
+            #      nginx:1.25 -> nginx:1.25
+            IMAGE_PATH="$SRC_IMAGE"
+            FIRST_PART="${SRC_IMAGE%%/*}"
+            if [[ "$SRC_IMAGE" == */* ]] && [[ "$FIRST_PART" == *.* || "$FIRST_PART" == *:* || "$FIRST_PART" == "localhost" ]]; then
+              IMAGE_PATH="${SRC_IMAGE#*/}"
+            fi
+
+            NAME_PART="${IMAGE_PATH%%:*}"
+            TAG_PART=""
+            if [[ "$IMAGE_PATH" == *:* ]]; then
+              TAG_PART=":${IMAGE_PATH#*:}"
+            fi
+            NAME_LOWER="$(echo "$NAME_PART" | tr '[:upper:]' '[:lower:]')"
+            DST_IMAGE="${TARGET_PREFIX}/${NAME_LOWER}${TAG_PART}"
+
+            echo "Source:      $SRC_IMAGE"
+            echo "Destination: $DST_IMAGE"
+            crane copy "$SRC_IMAGE" "$DST_IMAGE"
+          done
